@@ -1,0 +1,52 @@
+
+{% if karma_status %}
+<section class="karma-status" aria-label="Karma status">
+
+    <div class="karma-status__grid">
+
+        <div class="karma-status__item">
+            <span>Question Slots</span>
+            <strong>{{ karma_status.remaining_slots }}</strong>
+        </div>
+
+        <div class="karma-status__item">
+            <span>Bonus Slots Earned</span>
+            <strong>{{ karma_status.total_bonus_slots }}</strong>
+        </div>
+
+        <div class="karma-status__item">
+            <span>Unused Credits</span>
+            <strong>{{ karma_status.unused_credits }}</strong>
+        </div>
+
+    </div>
+
+    <div class="karma-status__progress-info">
+        <span>Karma Progress</span>
+        <strong>{{ karma_status.credit_progress }}/3</strong>
+    </div>
+
+    <div class="karma-status__progress-track">
+        <div
+            class="karma-status__progress-fill"
+            style="width: {{ karma_status.progress_percent }}%;"
+        ></div>
+    </div>
+
+    {% if karma_status.remaining_slots == 0 %}
+        <div class="karma-status__warning">
+            <strong>Question slots exhausted!</strong>
+
+            <p>
+                You cannot post another question until you earn
+                additional Karma slots.
+
+                You need {{ karma_status.answers_needed }}
+                more eligible answer{{ karma_status.answers_needed|pluralize }}
+                to earn 5 bonus slots.
+            </p>
+        </div>
+    {% endif %}
+
+</section>
+{% endif %}

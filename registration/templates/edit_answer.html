@@ -8,6 +8,8 @@
 
     <!-- Favicon -->
     <link rel="icon" href="{% static 'images/logo.png' %}" type="image/png">
+    <!-- Karma Status CSS -->
+    <link rel="stylesheet" href="{% static 'karma.css' %}"
     <style>
         * {
             margin: 0;
@@ -145,6 +147,7 @@
     </style>
 </head>
 <body>
+    {% include "includes/karma_status.html" %}
     <div class="header">
         <div class="brand">
             <img src="{% static 'images/logo.png' %}" alt="AcaBuddy logo">

@@ -1,211 +1,253 @@
-
 import json
+import math
 import os
 
 from dotenv import load_dotenv
-from google import genai
-from google.genai import types
+from openai import OpenAI
 
+
+# Load environment variables from the project's .env file.
 load_dotenv()
 
-# Gemini models
-SMART_MODEL = "gemini-2.5-flash"
-FAST_MODEL = "gemini-2.5-flash"
+# The OpenRouter dashboard key is labelled "verf_key".
+# Put its actual secret token (sk-or-v1-...) in .env as:
+# verf_key=sk-or-v1-your_actual_secret_token
+VERF_KEY = os.getenv("verf_key", "").strip()
 
-# Read the API key from the environment.
-api_key = os.getenv("GEMINI_API_KEY_VERIFIER")
+# OpenRouter's free router automatically selects an available free model.
+VERIFIER_MODEL = os.getenv("VERIFIER_MODEL", "openrouter/free")
 
-# Avoid crashing Django during module import if the key is missing.
-client = genai.Client(api_key=api_key) if api_key else None
+# Initialize one OpenRouter client. No Gemini client/fallback is used here.
+client = (
+    OpenAI(
+        api_key=VERF_KEY,
+        base_url="https://openrouter.ai/api/v1",
+    )
+    if VERF_KEY
+    else None
+)
 
 
-def call_llm(prompt, system_prompt, model, json_mode=False):
+def call_llm(prompt, system_prompt, model=None, json_mode=False):
     """
-    Wrapper for Gemini API calls.
-    Supports system instructions and JSON output.
+    Call OpenRouter using its OpenAI-compatible Chat Completions API.
+
+    Returns assistant text, or a string beginning with 'Error:' on failure.
     """
     if client is None:
-        return "Error: GEMINI_API_KEY environment variable is not set."
+        return (
+            "Error: OpenRouter key is missing. Add the actual API secret "
+            "to .env as verf_key=sk-or-v1-... and restart Django."
+        )
+
+    request_args = {
+        "model": model or VERIFIER_MODEL,
+        "messages": [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": prompt},
+        ],
+        "temperature": 0.2 if json_mode else 0.0,
+    }
+
+    # The free router can choose a model that supports structured JSON output.
+    if json_mode:
+        request_args["response_format"] = {"type": "json_object"}
 
     try:
-        config = types.GenerateContentConfig(
-            system_instruction=system_prompt,
-            temperature=0.2 if json_mode else 0.0,
-            response_mime_type="application/json" if json_mode else "text/plain",
-        )
+        response = client.chat.completions.create(**request_args)
 
-        response = client.models.generate_content(
-            model=model,
-            contents=prompt,
-            config=config,
-        )
+        if not response.choices:
+            return "Error: OpenRouter returned no choices."
 
-        if response.text:
-            return response.text
+        content = response.choices[0].message.content
 
-        return "Error: Gemini returned an empty response."
+        if not isinstance(content, str) or not content.strip():
+            return "Error: OpenRouter returned empty content."
 
-    except Exception as e:
-        return f"Error: {str(e)}"
+        return content.strip()
+
+    except Exception as exc:
+        # Do not misrepresent provider failures as an incorrect student answer.
+        print(f"OpenRouter verification request failed: {exc}")
+        return f"Error: OpenRouter request failed: {exc}"
 
 
-# --- AGENT 1: THE SOLVER ---
+# --------------------------------------------------
+# AGENT 1: THE SOLVER
+# --------------------------------------------------
+
 def solver(question, domain):
     system = f"""
-    You are an expert professional in {domain}.
+You are an expert professional in {domain}.
 
-    Your task is to solve the user's problem accurately and concisely,
-    following modern best practices.
+Your task is to solve the user's problem accurately and concisely,
+following accepted technical and academic standards.
 
-    1. Rely on your internal knowledge.
-    2. Do not use any provided candidate answer to generate the reference.
-    3. Be concise and provide code or steps when applicable.
-    4. For subjective questions, give the generally accepted academic view.
-    """
+1. Rely on your own knowledge to produce the reference solution.
+2. Do not use any candidate answer to generate the reference solution.
+3. Be concise, but include important reasoning, facts, or steps.
+4. For subjective questions, explain the generally accepted academic view.
+"""
+    return call_llm(question, system, VERIFIER_MODEL)
 
-    return call_llm(question, system, SMART_MODEL)
 
+# --------------------------------------------------
+# AGENT 2: THE COMPARATOR
+# --------------------------------------------------
 
-# --- AGENT 2: THE COMPARATOR ---
 def comparator(question, reference, target):
     system = """
-    You are a meticulous technical auditor.
+You are a meticulous technical auditor.
 
-    Compare the Reference Solution with the Candidate Answer.
-    Determine whether the candidate is functionally equivalent.
+Compare the Reference Solution with the Candidate Answer.
+Determine whether the candidate is factually and functionally equivalent.
 
-    INSTRUCTIONS:
-    1. If both convey the same meaning and logic, output:
-       NO SEMANTIC DIFFERENCES.
-    2. If there are logical errors or missing facts, list them as bullets.
-    3. Ignore tone, formatting, and variable naming.
-    4. If the candidate uses a different but valid approach,
-       explicitly identify it as valid.
-    """
+INSTRUCTIONS:
+1. If both convey the same meaning and logic, output exactly:
+   NO SEMANTIC DIFFERENCES.
+2. If there are logical errors or missing facts, identify them clearly.
+3. Ignore tone, formatting, grammar, and variable naming unless they
+   change the meaning.
+4. If the candidate uses a different but valid approach, identify it as valid.
+5. Do not invent errors or omissions that are not supported by the comparison.
+"""
 
     user_input = f"""
-    [QUESTION]:
-    {question}
+[QUESTION]
+{question}
 
-    [REFERENCE SOLUTION]:
-    {reference}
+[REFERENCE SOLUTION]
+{reference}
 
-    [CANDIDATE ANSWER]:
-    {target}
-    """
+[CANDIDATE ANSWER]
+{target}
+"""
+    return call_llm(user_input, system, VERIFIER_MODEL)
 
-    return call_llm(user_input, system, SMART_MODEL)
 
+# --------------------------------------------------
+# AGENT 3: THE CRITIC
+# --------------------------------------------------
 
-# --- AGENT 3: THE CRITIC ---
 def critic(question, comparison, target):
     system = """
-    You are an expert domain grader.
+You are an expert domain grader.
 
-    Score the Candidate Answer based on factual accuracy and the Audit Report.
+Score the Candidate Answer based on factual accuracy and the Audit Report.
 
-    INSTRUCTIONS:
-    1. Prioritize meaning over wording.
-    2. Ignore stylistic differences unless they change the meaning.
-    3. Identify the core facts in the reference solution.
-    4. Check whether those facts appear in the candidate answer.
+INSTRUCTIONS:
+1. Prioritize meaning and correctness over wording.
+2. Ignore stylistic differences unless they change the meaning.
+3. Check whether the candidate contains the important facts and reasoning.
+4. Do not penalize a different approach when it is valid.
+5. Do not assume the audit report is correct; use the question and candidate
+   answer to make the final judgement.
 
-    SCORING:
-    - 1.0: Correct and semantically equivalent.
-    - 0.8: Correct with minor omissions.
-    - 0.5: Partially correct; core concepts are missing.
-    - 0.0: Incorrect or dangerously wrong.
+SCORING:
+- 1.0: Correct and substantially complete.
+- 0.8: Correct with minor omissions.
+- 0.5: Partially correct; important concepts are missing.
+- 0.0: Incorrect, irrelevant, or dangerously wrong.
 
-    Return ONLY a valid JSON object with this structure:
-    {
-      "score": 0.0,
-      "reasoning": "Concise explanation of factual accuracy"
-    }
-    """
+Return ONLY one valid JSON object with these keys:
+{"score": 0.0, "reasoning": "Concise explanation of factual accuracy"}
+The score must be a finite number between 0.0 and 1.0.
+"""
 
     user_input = f"""
-    [QUESTION]:
-    {question}
+[QUESTION]
+{question}
 
-    [CANDIDATE ANSWER]:
-    {target}
+[CANDIDATE ANSWER]
+{target}
 
-    [AUDIT REPORT]:
-    {comparison}
-    """
-
+[AUDIT REPORT]
+{comparison}
+"""
     return call_llm(
         user_input,
         system,
-        FAST_MODEL,
+        VERIFIER_MODEL,
         json_mode=True,
     )
 
 
-# --- MAIN WORKFLOW ---
+# --------------------------------------------------
+# JSON RESPONSE PARSER
+# --------------------------------------------------
+
+def _parse_verdict(verdict_text):
+    """Parse a JSON verdict, allowing optional Markdown code fences."""
+    cleaned = verdict_text.strip()
+
+    if cleaned.startswith("```"):
+        lines = cleaned.splitlines()
+        if lines and lines[0].startswith("```"):
+            lines = lines[1:]
+        if lines and lines[-1].strip() == "```":
+            lines = lines[:-1]
+        cleaned = "\n".join(lines).strip()
+
+    result = json.loads(cleaned)
+    score = float(result["score"])
+
+    if not math.isfinite(score) or not 0.0 <= score <= 1.0:
+        raise ValueError("Score must be a finite number between 0.0 and 1.0.")
+
+    reasoning = str(result.get("reasoning", "")).strip()
+    return score, reasoning
+
+
+# --------------------------------------------------
+# MAIN WORKFLOW
+# --------------------------------------------------
+
 def verify_answer(question: str, answer_text: str, domain: str):
-    # Step 1: Generate a reference solution.
-    reference_sol = solver(question, domain)
+    """
+    Run Solver -> Comparator -> Critic.
 
-    # Stop if the reference generation failed.
-    if reference_sol.startswith("Error:"):
+    Return the same dictionary contract used by the existing dispatcher.
+    """
+    reference_solution = solver(question, domain)
+    if reference_solution.startswith("Error:"):
         return {
             "score": 0.0,
-            "reasoning": reference_sol,
+            "reasoning": reference_solution,
             "audit": "",
             "verified": False,
         }
 
-    # Step 2: Compare the reference with the candidate.
-    diffs = comparator(question, reference_sol, answer_text)
-
-    if diffs.startswith("Error:"):
+    comparison = comparator(question, reference_solution, answer_text)
+    if comparison.startswith("Error:"):
         return {
             "score": 0.0,
-            "reasoning": diffs,
+            "reasoning": comparison,
             "audit": "",
             "verified": False,
         }
 
-    # Step 3: Grade the candidate.
-    verdict_json = critic(question, diffs, answer_text)
-
-    if verdict_json.startswith("Error:"):
+    verdict_text = critic(question, comparison, answer_text)
+    if verdict_text.startswith("Error:"):
         return {
             "score": 0.0,
-            "reasoning": verdict_json,
-            "audit": diffs,
+            "reasoning": verdict_text,
+            "audit": comparison,
             "verified": False,
         }
 
     try:
-        # Handle JSON enclosed in Markdown code fences, if returned.
-        cleaned = verdict_json.strip()
-
-        if cleaned.startswith("```"):
-            cleaned = cleaned.split("\n", 1)[1]
-            if cleaned.rstrip().endswith("```"):
-                cleaned = cleaned.rstrip()[:-3].strip()
-
-        result = json.loads(cleaned)
-        score = float(result["score"])
-
-        # Validate the returned score.
-        if not 0.0 <= score <= 1.0:
-            raise ValueError("Score must be between 0.0 and 1.0.")
-
+        score, reasoning = _parse_verdict(verdict_text)
         return {
             "score": score,
-            "reasoning": str(result.get("reasoning", "")),
-            "audit": diffs,
+            "reasoning": reasoning,
+            "audit": comparison,
             "verified": score >= 0.6,
         }
-
-    except (json.JSONDecodeError, KeyError, TypeError, ValueError) as e:
+    except (json.JSONDecodeError, KeyError, TypeError, ValueError) as exc:
         return {
             "score": 0.0,
-            "reasoning": f"AI verification failed: {str(e)}",
-            "audit": verdict_json,
+            "reasoning": f"AI verification failed: {exc}",
+            "audit": verdict_text,
             "verified": False,
         }
 

@@ -9,6 +9,8 @@
     <!-- Favicon -->
     <link rel="icon" href="{% static 'images/logo.png' %}" type="image/png">
     <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.0.0-beta3/css/all.min.css">
+    <!-- Karma Status CSS -->
+    <link rel="stylesheet" href="{% static 'karma.css' %}">
     
     <style>
         /* --- General Variables and Reset (Blue Theme) --- */
@@ -222,6 +224,7 @@
     </style>
 </head>
 <body>
+    {% include "includes/karma_status.html" %}
 
     <div class="answer-box-container">
 

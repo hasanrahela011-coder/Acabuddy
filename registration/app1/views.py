@@ -1,75 +1,136 @@
 import json
-from django.shortcuts import render, redirect, HttpResponse, get_object_or_404
-from django.contrib.auth.models import User
+from collections import Counter
+from datetime import date, timedelta
+
+from django.contrib import messages
 from django.contrib.auth import authenticate, login, logout, update_session_auth_hash
 from django.contrib.auth.decorators import login_required
-from .models import Question, Answer, MentorSession
-from .forms import QuestionForm, AnswerForm, ProfilePictureForm, UsernameChangeForm
-from collections import Counter
-from django.db.models import Count
 from django.contrib.auth.forms import PasswordChangeForm
+from django.contrib.auth.models import User
 from django.core.paginator import Paginator
-from ai_pipelines.ai_verifier import verify_answer
-from ai_pipelines.mentor import call_free_model
-from django.contrib import messages
+from django.db import transaction
 from django.http import JsonResponse
+from django.shortcuts import get_object_or_404, redirect, render
+from django.views.decorators.csrf import csrf_exempt
+
+from ai_pipelines.mentor import call_free_model
+
+from .forms import (
+    AnswerForm,
+    ProfilePictureForm,
+    QuestionForm,
+    UsernameChangeForm,
+)
+from .karma import (
+    award_eligible_answer,
+    revoke_answer_credit,
+    revoke_question_credits,
+)
+from .models import Answer, KarmaAccount, MentorSession, Question
 from .similarity import find_similar_questions
-from datetime import date, timedelta
-from django .views.decorators.csrf import csrf_exempt
+
+
 # Create your views here.
 
-@login_required(login_url = 'login')
-def HomePage(request):
 
-    tag = request.GET.get('tag')
+@login_required(login_url="login")
+def HomePage(request):
+    """Display questions, optionally filtered by tag."""
+    tag = request.GET.get("tag")
 
     if tag:
-        questions = Question.objects.filter(tags__icontains=tag).order_by('-created_at')
+        questions = Question.objects.filter(
+            tags__icontains=tag
+        ).select_related("user").order_by("-created_at")
     else:
-        questions = Question.objects.select_related('user').order_by("-created_at")
+        questions = Question.objects.select_related(
+            "user"
+        ).order_by("-created_at")
 
-    for q in questions:
-        if q.tags:
-            q.tag_list = [t.strip() for t in q.tags.split(',') if t.strip()]
+    for question in questions:
+        if question.tags:
+            question.tag_list = [
+                item.strip()
+                for item in question.tags.split(",")
+                if item.strip()
+            ]
         else:
-            q.tag_list = []
-    
-    tag_counter = Counter()
+            question.tag_list = []
 
-    for q in Question.objects.exclude(tags=''):
-        tags = [t.strip() for t in q.tags.split(',') if t.strip()]
+    tag_counter = Counter()
+    for question in Question.objects.exclude(tags="").only("tags"):
+        tags = [
+            item.strip()
+            for item in question.tags.split(",")
+            if item.strip()
+        ]
         tag_counter.update(tags)
-    top_tags = [tag for tag, count in tag_counter.most_common(3)]
+
+    top_tags = [item for item, _count in tag_counter.most_common(3)]
 
     context = {
-        'questions': questions,
-        'active_tag': tag,
-        'top_tags': top_tags
+        "questions": questions,
+        "active_tag": tag,
+        "top_tags": top_tags,
     }
-    return render(request, 'home.html', context)
+    return render(request, "home.html", context)
 
-@login_required(login_url='login')
+
+@login_required(login_url="login")
 def ask_question(request):
     if request.method == "POST":
         form = QuestionForm(request.POST, request.FILES)
-        if form.is_valid():
-            title = form.cleaned_data['title']
-            body = form.cleaned_data['body']
-            combined_text = title + ' ' + body
 
+        if form.is_valid():
+            title = form.cleaned_data["title"]
+            body = form.cleaned_data["body"]
+            combined_text = f"{title} {body}"
+
+            # Similarity work stays outside the account-locking transaction.
             if "force_post" not in request.POST:
                 similar_questions = find_similar_questions(combined_text)
-
                 if similar_questions:
-                    return render(request, 'similar_questions.html', {'form': form, 'similar_questions': similar_questions})
-            
-            q = form.save(commit=False)
-            q.user = request.user
-            q.save()
+                    return render(request, "similar_questions.html", {
+                        "form": form,
+                        "similar_questions": similar_questions,
+                    })
+
+            question = form.save(commit=False)
+            question.user = request.user
+
+            # Generate the embedding before acquiring the Karma account lock.
+            question.prepare_embedding()
+
+            with transaction.atomic():
+                # Supports students created before Karma was introduced.
+                account, _created = KarmaAccount.objects.get_or_create(
+                    user=request.user
+                )
+
+                account = KarmaAccount.objects.select_for_update().get(
+                    pk=account.pk
+                )
+
+                if account.remaining_slots <= 0:
+                    form.add_error(
+                        None,
+                        "You have used all your question slots. "
+                        "Earn Karma credits to unlock more slots.",
+                    )
+                    return render(request, "ask_question.html", {"form": form})
+
+                # Question save and slot deduction commit or roll back together.
+                question.save()
+                account.remaining_slots -= 1
+                account.save(update_fields=["remaining_slots", "updated_at"])
+
             return redirect("home")
+
     else:
         form = QuestionForm()
+
     return render(request, "ask_question.html", {"form": form})
+
 
 @login_required(login_url='login')
 def question_detail(request, question_id):
@@ -78,6 +139,7 @@ def question_detail(request, question_id):
 
     if request.method == "POST":
         form = AnswerForm(request.POST, request.FILES)
+
         if form.is_valid():
             a = form.save(commit=False)
             a.user = request.user
@@ -87,7 +149,11 @@ def question_detail(request, question_id):
             from ai_pipelines.dispatcher import run_ai_verification
             run_ai_verification(a)
 
+            # Award Karma if the answer is eligible
+            award_eligible_answer(a)
+
             return redirect("question_detail", question_id=question.id)
+
     else:
         form = AnswerForm()
 
@@ -113,41 +179,58 @@ If student asks for full solution:
 Encourage them to try once more before revealing.
 """
 
+
 @csrf_exempt
 def start_mentor(request):
-    if request.method == "POST":
-        data = json.loads(request.body)
-        question_id = data.get("question_id")
+    if not request.user.is_authenticated:
+        return JsonResponse({"error": "Please log in."}, status=401)
 
-        question = get_object_or_404(Question, id=question_id)
+    if request.method != "POST":
+        return JsonResponse({"error": "POST required."}, status=405)
 
-        # Only question owner allowed
-        if request.user != question.user:
-            return JsonResponse({"error": "Unauthorized"}, status=403)
+    data = json.loads(request.body)
+    question_id = data.get("question_id")
 
-        system_msg = {"role": "system", "content": MENTOR_SYSTEM_PROMPT}
-        user_msg = {
-            "role": "user",
-            "content": f"The student asked: {question.title}. Start guiding them."
-        }
+    question = get_object_or_404(Question, id=question_id)
 
-        conversation = [system_msg, user_msg]
+    # Only question owner allowed
+    if request.user != question.user:
+        return JsonResponse({"error": "Unauthorized"}, status=403)
 
-        mentor_reply = call_free_model(conversation)
+    system_msg = {
+        "role": "system",
+        "content": MENTOR_SYSTEM_PROMPT
+    }
 
-        conversation.append({"role": "assistant", "content": mentor_reply})
+    user_msg = {
+        "role": "user",
+        "content": f"The student asked: {question.title}. Start guiding them."
+    }
 
-        session = MentorSession.objects.create(
-            user=request.user,
-            question=question,
-            conversation=conversation
-        )
+    conversation = [system_msg, user_msg]
 
-        return JsonResponse({
-            "session_id": session.id,
-            "mentor_message": mentor_reply
-        })
+    # Pass the logged-in student to Mentor AI
+    mentor_reply = call_free_model(
+        conversation,
+        student_user=request.user
+    )
 
+    conversation.append({
+        "role": "assistant",
+        "content": mentor_reply
+    })
+
+    # Create session AFTER generating the response
+    session = MentorSession.objects.create(
+        user=request.user,
+        question=question,
+        conversation=conversation
+    )
+
+    return JsonResponse({
+        "session_id": session.id,
+        "mentor_message": mentor_reply
+    })
 
 @csrf_exempt
 def mentor_chat(request):
@@ -170,7 +253,10 @@ def mentor_chat(request):
         if len(session.conversation) > 12:
             session.conversation = session.conversation[-12:]
 
-        mentor_reply = call_free_model(session.conversation)
+        mentor_reply = call_free_model(
+    session.conversation,
+    student_user=request.user
+)
 
         session.conversation.append({
             "role": "assistant",
@@ -425,30 +511,78 @@ def LeaderboardPage(request):
 
 @login_required(login_url='login')
 def delete_question(request, question_id):
-    """Delete a question (only by owner)"""
+    """Delete a question (only by owner)."""
+
     question = get_object_or_404(Question, id=question_id)
-    
-    if request.user == question.user:
+
+    if request.user != question.user:
+        messages.error(
+            request,
+            'You can only delete your own questions!'
+        )
+        return redirect(
+            'question_detail',
+            question_id=question_id
+        )
+
+    with transaction.atomic():
+
+        # Revoke related Karma credits before deleting
+        # the question and its cascading answers.
+        revoke_question_credits(
+            question,
+            reason="Original question was deleted."
+        )
+
         question.delete()
-        messages.success(request, 'Question deleted successfully!')
-        return redirect('home')
-    else:
-        messages.error(request, 'You can only delete your own questions!')
-        return redirect('question_detail', question_id=question_id)
+
+    messages.success(
+        request,
+        'Question deleted successfully!'
+    )
+
+    return redirect('home')
+
 
 @login_required(login_url='login')
 def delete_answer(request, answer_id):
-    """Delete an answer (only by owner)"""
+    """Delete an answer (only by owner)."""
+
     answer = get_object_or_404(Answer, id=answer_id)
-    question_id = answer.question.id
-    
-    if request.user == answer.user:
+    question_id = answer.question_id
+
+    if request.user != answer.user:
+        messages.error(
+            request,
+            'You can only delete your own answers!'
+        )
+
+        return redirect(
+            'question_detail',
+            question_id=question_id
+        )
+
+    with transaction.atomic():
+
+        # Revoke the answer's Karma credit before
+        # deleting the answer and clearing its FK.
+        revoke_answer_credit(
+            answer,
+            reason="Original answer was deleted."
+        )
+
         answer.delete()
-        messages.success(request, 'Answer deleted successfully!')
-    else:
-        messages.error(request, 'You can only delete your own answers!')
-    
-    return redirect('question_detail', question_id=question_id)
+
+    messages.success(
+        request,
+        'Answer deleted successfully!'
+    )
+
+    return redirect(
+        'question_detail',
+        question_id=question_id
+    )
+
 
 @login_required(login_url='login')
 def edit_question(request, question_id):
@@ -473,29 +607,54 @@ def edit_question(request, question_id):
         "question": question
     })
 
+
 @login_required(login_url='login')
 def edit_answer(request, answer_id):
-    """Edit an answer (only by owner)"""
+    """Edit an answer (only by owner)."""
+
     answer = get_object_or_404(Answer, id=answer_id)
-    
+
     if request.user != answer.user:
-        messages.error(request, 'You can only edit your own answers!')
-        return redirect('question_detail', question_id=answer.question.id)
-    
+        messages.error(
+            request,
+            'You can only edit your own answers!'
+        )
+        return redirect(
+            'question_detail',
+            question_id=answer.question.id
+        )
+
     if request.method == "POST":
-        form = AnswerForm(request.POST, request.FILES, instance=answer)
+        form = AnswerForm(
+            request.POST,
+            request.FILES,
+            instance=answer
+        )
+
         if form.is_valid():
-            form.save()
-            
-            # Re-run AI verification
+            answer = form.save()
+
+            # Re-run AI verification outside any Karma transaction.
             from ai_pipelines.dispatcher import run_ai_verification
             run_ai_verification(answer)
-            
-            messages.success(request, 'Answer updated and re-verified!')
-            return redirect('question_detail', question_id=answer.question.id)
+
+            # Re-evaluate Karma after verification is persisted.
+            from .karma import award_eligible_answer
+            award_eligible_answer(answer)
+
+            messages.success(
+                request,
+                'Answer updated and re-verified!'
+            )
+
+            return redirect(
+                'question_detail',
+                question_id=answer.question.id
+            )
+
     else:
         form = AnswerForm(instance=answer)
-    
+
     return render(request, "edit_answer.html", {
         "form": form,
         "answer": answer
@@ -556,4 +715,3 @@ def derive_domain_from_tags(tags):
     tag_list = [t.strip() for t in tags.split(",") if t.strip()]
 
     return ", ".join(tag_list[:3])  # limit to top 3
-
