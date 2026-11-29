@@ -355,11 +355,15 @@
 
         <h3 class="section-title">Submit Your Answer</h3>
         <div class="answer-submission-box">
-            <form method="post" enctype="multipart/form-data">
-                {% csrf_token %}
-                {{ form.as_p }}
-                <button type="submit" class="submit-btn">Submit Answer</button>
-            </form>
+            <form method="POST" enctype="multipart/form-data">
+
+    {% csrf_token %}
+
+    {{ form.as_p }}
+
+    <button type="submit">Submit Answer</button>
+
+</form>
         </div>
 
     </div>
