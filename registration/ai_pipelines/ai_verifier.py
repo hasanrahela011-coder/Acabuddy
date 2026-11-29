@@ -1,3 +1,4 @@
+
 import json
 import math
 import os
@@ -5,249 +6,503 @@ import os
 from dotenv import load_dotenv
 from openai import OpenAI
 
+# Gemini is an optional fallback. If its package is missing,
+# OpenRouter can still work normally.
+try:
+    from google import genai
+    from google.genai import types
+except ImportError:
+    genai = None
+    types = None
 
-# Load environment variables from the project's .env file.
+
+# ==========================================
+# CONFIGURATION
+# ==========================================
+
 load_dotenv()
 
-# The OpenRouter dashboard key is labelled "verf_key".
-# Put its actual secret token (sk-or-v1-...) in .env as:
-# verf_key=sk-or-v1-your_actual_secret_token
-VERF_KEY = os.getenv("verf_key", "").strip()
+# Primary: OpenRouter
+VERF_KEY = (
+    os.getenv("verf_key")
+    or os.getenv("VERF_KEY")
+    or os.getenv("OPENROUTER_API_KEY")
+    or ""
+).strip()
 
-# OpenRouter's free router automatically selects an available free model.
-VERIFIER_MODEL = os.getenv("VERIFIER_MODEL", "openrouter/free")
+VERIFIER_MODEL = os.getenv(
+    "VERIFIER_MODEL",
+    "openrouter/free"
+)
 
-# Initialize one OpenRouter client. No Gemini client/fallback is used here.
-client = (
+# Fallback: Gemini
+GEMINI_KEY = (
+    os.getenv("GEMINI_API_KEY_VERIFIER")
+    or os.getenv("GEMINI_API_KEY_MENTOR")
+    or ""
+).strip()
+
+GEMINI_MODEL = os.getenv(
+    "GEMINI_VERIFIER_MODEL",
+    "gemini-3.5-flash-lite"
+)
+
+openrouter_client = (
     OpenAI(
         api_key=VERF_KEY,
         base_url="https://openrouter.ai/api/v1",
+        timeout=45.0,
     )
-    if VERF_KEY
+    if VERF_KEY else None
+)
+
+gemini_client = (
+    genai.Client(api_key=GEMINI_KEY)
+    if GEMINI_KEY and genai is not None
     else None
 )
 
 
-def call_llm(prompt, system_prompt, model=None, json_mode=False):
-    """
-    Call OpenRouter using its OpenAI-compatible Chat Completions API.
+# ==========================================
+# LENIENT EXAMINER PROMPT
+# ==========================================
 
-    Returns assistant text, or a string beginning with 'Error:' on failure.
-    """
-    if client is None:
-        return (
-            "Error: OpenRouter key is missing. Add the actual API secret "
-            "to .env as verf_key=sk-or-v1-... and restart Django."
-        )
+EXAMINER_PROMPT = """
+You are Acabuddy's friendly and fair school-level AI examiner.
 
-    request_args = {
-        "model": model or VERIFIER_MODEL,
-        "messages": [
-            {"role": "system", "content": system_prompt},
-            {"role": "user", "content": prompt},
-        ],
-        "temperature": 0.2 if json_mode else 0.0,
-    }
+Your job is to evaluate student answers fairly.
+You are NOT a strict academic examiner.
 
-    # The free router can choose a model that supports structured JSON output.
-    if json_mode:
-        request_args["response_format"] = {"type": "json_object"}
+IMPORTANT PHILOSOPHY:
+Reward understanding, not perfect wording.
 
-    try:
-        response = client.chat.completions.create(**request_args)
+GENERAL RULES:
 
-        if not response.choices:
-            return "Error: OpenRouter returned no choices."
+1. Understand what the question is asking before grading.
+2. Accept answers that are relevant and substantially correct.
+3. Give partial credit generously.
+4. Do not require students to reproduce a textbook answer.
+5. Accept short answers if they communicate the correct idea.
+6. Ignore minor grammar, spelling and formatting mistakes.
+7. Do not demand unnecessary technical details.
+8. Do not penalize students for using simpler language.
+9. Different explanations and valid approaches must receive credit.
+10. Never invent requirements that the question did not ask for.
 
-        content = response.choices[0].message.content
+QUESTION INTERPRETATION:
 
-        if not isinstance(content, str) or not content.strip():
-            return "Error: OpenRouter returned empty content."
+A short question can be a complete question.
 
-        return content.strip()
+Examples:
+- "Explain digestion system"
+- "Define photosynthesis"
+- "What is Newton's third law?"
+- "Describe the water cycle."
 
-    except Exception as exc:
-        # Do not misrepresent provider failures as an incorrect student answer.
-        print(f"OpenRouter verification request failed: {exc}")
-        return f"Error: OpenRouter request failed: {exc}"
+Treat these as complete academic questions.
 
+Do NOT complain that the question lacks details if its
+main educational purpose is understandable.
 
-# --------------------------------------------------
-# AGENT 1: THE SOLVER
-# --------------------------------------------------
+SPECIAL RULE FOR EXPLAIN / DESCRIBE QUESTIONS:
 
-def solver(question, domain):
-    system = f"""
-You are an expert professional in {domain}.
+Be especially generous with explanatory questions.
 
-Your task is to solve the user's problem accurately and concisely,
-following accepted technical and academic standards.
+For these questions:
+- A simple explanation of the central concept deserves credit.
+- A correct basic function or purpose deserves credit.
+- Relevant processes, examples or components deserve extra credit.
+- Missing minor details should NOT cause a zero score.
+- Do not require every organ, stage, component or technical detail.
+- A concise but correct explanation can receive a high score.
 
-1. Rely on your own knowledge to produce the reference solution.
-2. Do not use any candidate answer to generate the reference solution.
-3. Be concise, but include important reasoning, facts, or steps.
-4. For subjective questions, explain the generally accepted academic view.
-"""
-    return call_llm(question, system, VERIFIER_MODEL)
+PARTIAL CREDIT:
 
+Give credit when an answer contains meaningful correct information,
+even if it is incomplete.
 
-# --------------------------------------------------
-# AGENT 2: THE COMPARATOR
-# --------------------------------------------------
+An answer with one or two correct central ideas may receive 0.60-0.70.
 
-def comparator(question, reference, target):
-    system = """
-You are a meticulous technical auditor.
+A mostly correct but incomplete answer may receive 0.70-0.85.
 
-Compare the Reference Solution with the Candidate Answer.
-Determine whether the candidate is factually and functionally equivalent.
+A strong and substantially complete answer may receive 0.85-1.00.
 
-INSTRUCTIONS:
-1. If both convey the same meaning and logic, output exactly:
-   NO SEMANTIC DIFFERENCES.
-2. If there are logical errors or missing facts, identify them clearly.
-3. Ignore tone, formatting, grammar, and variable naming unless they
-   change the meaning.
-4. If the candidate uses a different but valid approach, identify it as valid.
-5. Do not invent errors or omissions that are not supported by the comparison.
-"""
+An answer that is related but very vague can receive 0.40-0.59.
 
-    user_input = f"""
-[QUESTION]
-{question}
+An unrelated or fundamentally incorrect answer should receive 0.00-0.30.
 
-[REFERENCE SOLUTION]
-{reference}
+IMPORTANT:
+Do not give 0.0 just because the answer is short.
+Do not give 0.0 because a reference solution contains details
+that the student was never explicitly required to provide.
 
-[CANDIDATE ANSWER]
-{target}
-"""
-    return call_llm(user_input, system, VERIFIER_MODEL)
-
-
-# --------------------------------------------------
-# AGENT 3: THE CRITIC
-# --------------------------------------------------
-
-def critic(question, comparison, target):
-    system = """
-You are an expert domain grader.
-
-Score the Candidate Answer based on factual accuracy and the Audit Report.
-
-INSTRUCTIONS:
-1. Prioritize meaning and correctness over wording.
-2. Ignore stylistic differences unless they change the meaning.
-3. Check whether the candidate contains the important facts and reasoning.
-4. Do not penalize a different approach when it is valid.
-5. Do not assume the audit report is correct; use the question and candidate
-   answer to make the final judgement.
+However, do not reward completely irrelevant answers or
+statements that are fundamentally factually incorrect.
 
 SCORING:
-- 1.0: Correct and substantially complete.
-- 0.8: Correct with minor omissions.
-- 0.5: Partially correct; important concepts are missing.
-- 0.0: Incorrect, irrelevant, or dangerously wrong.
+1.00 = Excellent and substantially complete.
+0.85 = Very good, with minor omissions.
+0.70 = Correct basic understanding, some missing details.
+0.60 = Meaningfully relevant and partially correct.
+0.40 = Weak or vague understanding.
+0.20 = Barely relevant.
+0.00 = Unrelated or fundamentally incorrect.
 
-Return ONLY one valid JSON object with these keys:
-{"score": 0.0, "reasoning": "Concise explanation of factual accuracy"}
-The score must be a finite number between 0.0 and 1.0.
+The final score must be between 0.0 and 1.0.
+
+Return ONLY valid JSON:
+
+{
+    "score": 0.0,
+    "reasoning": "Friendly, short explanation of the student's result.",
+    "audit": "Briefly identify what was correct and what was missing."
+}
 """
 
-    user_input = f"""
-[QUESTION]
-{question}
 
-[CANDIDATE ANSWER]
-{target}
+# ==========================================
+# OPENROUTER REQUEST
+# ==========================================
 
-[AUDIT REPORT]
-{comparison}
-"""
-    return call_llm(
-        user_input,
-        system,
-        VERIFIER_MODEL,
-        json_mode=True,
+def call_openrouter(prompt, system_prompt, json_mode=False):
+
+    if openrouter_client is None:
+        raise RuntimeError("OpenRouter API key is missing.")
+
+    request_args = {
+        "model": VERIFIER_MODEL,
+        "messages": [
+            {
+                "role": "system",
+                "content": system_prompt,
+            },
+            {
+                "role": "user",
+                "content": prompt,
+            },
+        ],
+        "temperature": 0.1,
+        "max_tokens": 700,
+    }
+
+    if json_mode:
+        request_args["response_format"] = {
+            "type": "json_object"
+        }
+
+    response = openrouter_client.chat.completions.create(
+        **request_args
+    )
+
+    if not response.choices:
+        raise RuntimeError("OpenRouter returned no choices.")
+
+    content = response.choices[0].message.content
+
+    if not isinstance(content, str) or not content.strip():
+        raise RuntimeError("OpenRouter returned empty content.")
+
+    return content.strip()
+
+
+# ==========================================
+# GEMINI FALLBACK REQUEST
+# ==========================================
+
+def call_gemini(prompt, system_prompt, json_mode=False):
+
+    if gemini_client is None:
+        raise RuntimeError("Gemini fallback is not configured.")
+
+    config = {
+        "system_instruction": system_prompt,
+        "temperature": 0.1,
+        "max_output_tokens": 700,
+    }
+
+    if json_mode:
+        config["response_mime_type"] = "application/json"
+
+    response = gemini_client.models.generate_content(
+        model=GEMINI_MODEL,
+        contents=prompt,
+        config=types.GenerateContentConfig(**config),
+    )
+
+    if not response.text or not response.text.strip():
+        raise RuntimeError("Gemini returned empty content.")
+
+    return response.text.strip()
+
+
+# ==========================================
+# UNIFIED AI REQUEST WITH FALLBACK
+# ==========================================
+
+def call_llm(
+    prompt,
+    system_prompt,
+    model=None,
+    json_mode=False,
+    force_gemini=False,
+):
+    """
+    Try OpenRouter first.
+    If it fails, automatically try Gemini.
+
+    force_gemini=True allows a retry with Gemini
+    when the primary model returns invalid JSON.
+    """
+
+    if force_gemini:
+
+        try:
+            print(f"Acabuddy Verifier: Trying Gemini {GEMINI_MODEL}")
+
+            result = call_gemini(
+                prompt,
+                system_prompt,
+                json_mode=json_mode,
+            )
+
+            print("Acabuddy Verifier: Gemini succeeded.")
+            return result
+
+        except Exception as exc:
+            print(
+                f"Gemini fallback failed: "
+                f"{type(exc).__name__}: {exc}"
+            )
+
+            return f"Error: All available AI providers failed. {exc}"
+
+    # PRIMARY: OPENROUTER
+    if openrouter_client is not None:
+
+        try:
+            print(f"Acabuddy Verifier: Trying {model or VERIFIER_MODEL}")
+
+            result = call_openrouter(
+                prompt,
+                system_prompt,
+                json_mode=json_mode,
+            )
+
+            print("Acabuddy Verifier: OpenRouter succeeded.")
+            return result
+
+        except Exception as exc:
+            print(
+                f"OpenRouter failed: "
+                f"{type(exc).__name__}: {exc}"
+            )
+
+    # FALLBACK: GEMINI
+    if gemini_client is not None:
+
+        try:
+            print(f"Acabuddy Verifier: Switching to Gemini {GEMINI_MODEL}")
+
+            result = call_gemini(
+                prompt,
+                system_prompt,
+                json_mode=json_mode,
+            )
+
+            print("Acabuddy Verifier: Gemini fallback succeeded.")
+            return result
+
+        except Exception as exc:
+            print(
+                f"Gemini fallback failed: "
+                f"{type(exc).__name__}: {exc}"
+            )
+
+            return f"Error: Both AI providers failed. {exc}"
+
+    return (
+        "Error: No working AI provider is configured. "
+        "Check your OpenRouter and Gemini API keys."
     )
 
 
-# --------------------------------------------------
-# JSON RESPONSE PARSER
-# --------------------------------------------------
+# ==========================================
+# JSON PARSER
+# ==========================================
 
 def _parse_verdict(verdict_text):
-    """Parse a JSON verdict, allowing optional Markdown code fences."""
+
     cleaned = verdict_text.strip()
 
+    # Remove Markdown code fences.
     if cleaned.startswith("```"):
         lines = cleaned.splitlines()
+
         if lines and lines[0].startswith("```"):
             lines = lines[1:]
+
         if lines and lines[-1].strip() == "```":
             lines = lines[:-1]
+
         cleaned = "\n".join(lines).strip()
 
-    result = json.loads(cleaned)
+    # Find JSON even if the model adds surrounding text.
+    start = cleaned.find("{")
+    end = cleaned.rfind("}")
+
+    if start == -1 or end == -1:
+        raise ValueError("No valid JSON object found.")
+
+    result = json.loads(cleaned[start:end + 1])
+
     score = float(result["score"])
 
     if not math.isfinite(score) or not 0.0 <= score <= 1.0:
-        raise ValueError("Score must be a finite number between 0.0 and 1.0.")
+        raise ValueError("Invalid score.")
 
-    reasoning = str(result.get("reasoning", "")).strip()
-    return score, reasoning
+    reasoning = str(
+        result.get("reasoning", "Answer evaluated.")
+    ).strip()
+
+    audit = str(
+        result.get("audit", "Direct evaluation against the question.")
+    ).strip()
+
+    return score, reasoning, audit
 
 
-# --------------------------------------------------
-# MAIN WORKFLOW
-# --------------------------------------------------
+# ==========================================
+# MAIN ANSWER VERIFICATION
+# ==========================================
 
 def verify_answer(question: str, answer_text: str, domain: str):
-    """
-    Run Solver -> Comparator -> Critic.
 
-    Return the same dictionary contract used by the existing dispatcher.
     """
-    reference_solution = solver(question, domain)
-    if reference_solution.startswith("Error:"):
+    Acabuddy answer verification.
+
+    1. Directly evaluates the answer against the question.
+    2. Uses forgiving school-level grading.
+    3. Uses OpenRouter as primary.
+    4. Uses Gemini automatically as fallback.
+    5. Preserves the existing dispatcher result format.
+    """
+
+    if not question or not str(question).strip():
+
         return {
             "score": 0.0,
-            "reasoning": reference_solution,
+            "reasoning": "The question is missing.",
             "audit": "",
             "verified": False,
         }
 
-    comparison = comparator(question, reference_solution, answer_text)
-    if comparison.startswith("Error:"):
+    if not answer_text or not str(answer_text).strip():
+
         return {
             "score": 0.0,
-            "reasoning": comparison,
+            "reasoning": "Please write an answer before submitting.",
             "audit": "",
             "verified": False,
         }
 
-    verdict_text = critic(question, comparison, answer_text)
+    question = str(question).strip()
+    answer_text = str(answer_text).strip()
+    domain = str(domain or "General").strip()
+
+    user_prompt = f"""
+Evaluate this student's answer.
+
+[SUBJECT / DOMAIN]
+{domain}
+
+[QUESTION]
+{question}
+
+[STUDENT ANSWER]
+{answer_text}
+
+IMPORTANT GRADING REMINDERS:
+
+- First understand the actual question.
+- Treat short educational questions as complete when understandable.
+- For "Explain" questions, accept simple, relevant explanations.
+- Reward correct basic concepts.
+- Do not demand a complete textbook explanation.
+- Do not invent missing requirements.
+- Give partial credit generously.
+- An answer can be correct even if it uses different wording.
+- If the answer contains a relevant correct explanation,
+  do not automatically give it a low score.
+
+Return the required JSON verdict.
+"""
+
+    # First attempt: OpenRouter, then automatic Gemini fallback.
+    verdict_text = call_llm(
+        user_prompt,
+        EXAMINER_PROMPT,
+        json_mode=True,
+    )
+
     if verdict_text.startswith("Error:"):
-        return {
-            "score": 0.0,
-            "reasoning": verdict_text,
-            "audit": comparison,
-            "verified": False,
-        }
 
-    try:
-        score, reasoning = _parse_verdict(verdict_text)
-        return {
-            "score": score,
-            "reasoning": reasoning,
-            "audit": comparison,
-            "verified": score >= 0.6,
-        }
-    except (json.JSONDecodeError, KeyError, TypeError, ValueError) as exc:
         return {
             "score": 0.0,
-            "reasoning": f"AI verification failed: {exc}",
+            "reasoning": (
+                "AI verification is temporarily unavailable. "
+                "Please try again later."
+            ),
             "audit": verdict_text,
             "verified": False,
         }
 
+    # Parse result.
+    try:
+
+        score, reasoning, audit = _parse_verdict(verdict_text)
+
+    except (json.JSONDecodeError, KeyError, TypeError, ValueError):
+
+        print(
+            "Acabuddy Verifier: Primary response was not valid JSON. "
+            "Retrying with Gemini."
+        )
+
+        # Retry once with Gemini if primary output is malformed.
+        fallback_text = call_llm(
+            user_prompt,
+            EXAMINER_PROMPT,
+            json_mode=True,
+            force_gemini=True,
+        )
+
+        if fallback_text.startswith("Error:"):
+
+            return {
+                "score": 0.0,
+                "reasoning": "AI verification failed. Please try again.",
+                "audit": fallback_text,
+                "verified": False,
+            }
+
+        try:
+
+            score, reasoning, audit = _parse_verdict(fallback_text)
+
+        except (json.JSONDecodeError, KeyError, TypeError, ValueError) as exc:
+
+            return {
+                "score": 0.0,
+                "reasoning": f"Could not read the AI verdict: {exc}",
+                "audit": "",
+                "verified": False,
+            }
+
+    print(f"Acabuddy Verifier final score: {score}")
+
+    return {
+        "score": score,
+        "reasoning": reasoning,
+        "audit": audit,
+        "verified": score >= 0.60,
+    }

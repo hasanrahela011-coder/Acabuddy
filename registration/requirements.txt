@@ -17,3 +17,5 @@ django-cloudinary-storage
 cohere
 pgvector
 openai
+openai
+python-dotenv
