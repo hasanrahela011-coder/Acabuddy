@@ -11,8 +11,7 @@ from django.core.paginator import Paginator
 from django.db import transaction
 from django.http import JsonResponse
 from django.shortcuts import get_object_or_404, redirect, render
-from django.views.decorators.csrf import csrf_exempt
-
+from django.views.decorators.csrf import csrf_exempt, ensure_csrf_cookie
 from ai_pipelines.mentor import call_free_model
 
 from .forms import (
@@ -34,6 +33,7 @@ from .similarity import find_similar_questions
 
 
 @login_required(login_url="login")
+@ensure_csrf_cookie
 def HomePage(request):
     """Display questions, optionally filtered by tag."""
     tag = request.GET.get("tag")
@@ -77,6 +77,7 @@ def HomePage(request):
 
 
 @login_required(login_url="login")
+@ensure_csrf_cookie
 def ask_question(request):
     if request.method == "POST":
         form = QuestionForm(request.POST, request.FILES)
@@ -133,6 +134,7 @@ def ask_question(request):
 
 
 @login_required(login_url='login')
+@ensure_csrf_cookie
 def question_detail(request, question_id):
     question = get_object_or_404(Question, id=question_id)
     answers = question.answers.all().order_by("-created_at")
@@ -268,6 +270,7 @@ def mentor_chat(request):
         return JsonResponse({"mentor_message": mentor_reply})
 
 @login_required(login_url='login')
+@ensure_csrf_cookie
 def ProfilePage(request):
     user = request.user
 
@@ -336,6 +339,7 @@ def ProfilePage(request):
 
 
 @login_required(login_url='login')
+@ensure_csrf_cookie
 def ProgressPage(request):
     user = request.user
     profile = user.profile
@@ -445,6 +449,7 @@ def ProgressPage(request):
     return render(request, "progress.html", context)
 
 @login_required(login_url='login')
+@ensure_csrf_cookie
 def account_settings(request):
     user = request.user
     profile = user.profile
@@ -482,6 +487,7 @@ def account_settings(request):
     })
 
 @login_required(login_url="login")
+@ensure_csrf_cookie
 def LeaderboardPage(request):
     users = User.objects.exclude(is_superuser=True)
 
@@ -585,6 +591,7 @@ def delete_answer(request, answer_id):
 
 
 @login_required(login_url='login')
+@ensure_csrf_cookie
 def edit_question(request, question_id):
     """Edit a question (only by owner)"""
     question = get_object_or_404(Question, id=question_id)
@@ -609,6 +616,7 @@ def edit_question(request, question_id):
 
 
 @login_required(login_url='login')
+@ensure_csrf_cookie
 def edit_answer(request, answer_id):
     """Edit an answer (only by owner)."""
 
@@ -660,6 +668,7 @@ def edit_answer(request, answer_id):
         "answer": answer
     })
 
+@ensure_csrf_cookie
 def LoginPage(request):
     error = None
     if request.method == 'POST':
@@ -673,6 +682,7 @@ def LoginPage(request):
             error = "Incorrect username or password."
     return render(request, 'login.html', {"error": error})
 
+@ensure_csrf_cookie
 def SignupPage(request):
     error = None
     success = None
@@ -700,6 +710,7 @@ def Logout(request):
     logout(request)
     return redirect('login')
 
+@ensure_csrf_cookie
 def landing_page(request):
     return render(request, 'landing_page.html')
 

@@ -9,8 +9,7 @@ load_dotenv()
 
 SECRET_KEY = os.getenv('SECRET_KEY', 'fallback-key')
 
-DEBUG = True
-
+DEBUG = os.getenv("DEBUG", "False").strip().lower() == "true"
 ALLOWED_HOSTS = ['*']
 
 INSTALLED_APPS = [
