@@ -34,6 +34,11 @@ CLOUDINARY_STORAGE = {
     "API_SECRET": os.environ.get("CLOUDINARY_API_SECRET"),
 }
 
+SECURE_PROXY_SSL_HEADER = (
+    "HTTP_X_FORWARDED_PROTO",
+    "https",
+)
+
 CSRF_TRUSTED_ORIGINS = [
     "https://acabuddy.vercel.app",
 ]
